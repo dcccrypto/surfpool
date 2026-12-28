@@ -8353,6 +8353,121 @@ mod tests {
     #[test_case(TestType::in_memory(); "with in-memory sqlite db")]
     #[test_case(TestType::no_db(); "with no db")]
     #[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
+    fn test_cascading_reset_account_clears_old_owner_index(test_type: TestType) {
+        let (mut svm, _events_rx, _geyser_rx) = test_type.initialize_svm();
+
+        let old_owner = Pubkey::new_unique();
+        let new_owner = Pubkey::new_unique();
+        let child = Pubkey::new_unique();
+
+        let owner_account = Account {
+            lamports: 2_000_000,
+            data: vec![],
+            owner: system_program::id(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        let child_under_old = Account {
+            lamports: 2_000_000,
+            data: vec![1, 2, 3],
+            owner: old_owner,
+            executable: false,
+            rent_epoch: 0,
+        };
+
+        svm.set_account(&old_owner, owner_account.clone()).unwrap();
+        svm.set_account(&child, child_under_old).unwrap();
+        assert_eq!(svm.get_account_owned_by(&old_owner).unwrap().len(), 1);
+
+        svm.reset_account(&old_owner, true).unwrap();
+        assert!(svm.get_account(&old_owner).unwrap().is_none());
+        assert!(svm.get_account(&child).unwrap().is_none());
+        assert!(svm.get_account_owned_by(&old_owner).unwrap().is_empty());
+
+        let child_under_new = Account {
+            lamports: 2_000_000,
+            data: vec![4, 5, 6],
+            owner: new_owner,
+            executable: false,
+            rent_epoch: 0,
+        };
+        svm.set_account(&old_owner, owner_account).unwrap();
+        svm.set_account(&child, child_under_new).unwrap();
+
+        assert!(
+            svm.get_account_owned_by(&old_owner).unwrap().is_empty(),
+            "old owner index must not retain a child moved to a new owner"
+        );
+        assert_eq!(svm.get_account_owned_by(&new_owner).unwrap().len(), 1);
+
+        svm.reset_account(&old_owner, true).unwrap();
+        let surviving = svm
+            .get_account(&child)
+            .unwrap()
+            .expect("second cascading reset of old owner must not delete child under new owner");
+        assert_eq!(surviving.owner, new_owner);
+    }
+
+    #[test_case(TestType::sqlite(); "with on-disk sqlite db")]
+    #[test_case(TestType::in_memory(); "with in-memory sqlite db")]
+    #[test_case(TestType::no_db(); "with no db")]
+    #[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
+    fn test_cascading_reset_account_clears_token_indexes(test_type: TestType) {
+        let (mut svm, _events_rx, _geyser_rx) = test_type.initialize_svm();
+
+        let token_owner = Pubkey::new_unique();
+        let delegate = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let token_account_pubkey = Pubkey::new_unique();
+
+        let mut token_account_data = [0u8; TokenAccount::LEN];
+        TokenAccount {
+            mint,
+            owner: token_owner,
+            amount: 1000,
+            delegate: COption::Some(delegate),
+            state: AccountState::Initialized,
+            is_native: COption::None,
+            delegated_amount: 500,
+            close_authority: COption::None,
+        }
+        .pack_into_slice(&mut token_account_data);
+
+        let account = Account {
+            lamports: 2_000_000,
+            data: token_account_data.to_vec(),
+            owner: spl_token_interface::id(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        svm.set_account(&token_account_pubkey, account).unwrap();
+
+        assert_eq!(
+            svm.get_token_accounts_by_owner(&token_owner).unwrap().len(),
+            1
+        );
+        assert_eq!(svm.get_token_accounts_by_delegate(&delegate).len(), 1);
+
+        svm.reset_account(&spl_token_interface::id(), true).unwrap();
+
+        assert!(
+            svm.get_token_accounts_by_owner(&token_owner)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(svm.get_token_accounts_by_delegate(&delegate).is_empty());
+        assert!(
+            svm.token_accounts
+                .get(&token_account_pubkey.to_string())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test_case(TestType::sqlite(); "with on-disk sqlite db")]
+    #[test_case(TestType::in_memory(); "with in-memory sqlite db")]
+    #[test_case(TestType::no_db(); "with no db")]
+    #[cfg_attr(feature = "postgres", test_case(TestType::postgres(); "with postgres db"))]
     fn test_is_slot_in_valid_range(test_type: TestType) {
         let (mut svm, _events_rx, _geyser_rx) = test_type.initialize_svm();
 
