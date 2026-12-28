@@ -1891,6 +1891,7 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
 
         Box::pin(async move {
             let confidential = update.confidential.clone();
+            let amount_updated = update.amount.is_some();
 
             if confidential.is_some() && token_program_id != spl_token_2022_interface::id() {
                 return Err(Error::invalid_params(
@@ -1984,10 +1985,12 @@ impl SurfnetCheatcodes for SurfnetCheatcodesRpc {
                     .map_err(|e| {
                         Error::invalid_params(format!("Failed to pack token account data: {}", e))
                     })?;
-                // Wrapped SOL backs the post-update amount with lamports on top
-                // of the rent floor for the account's actual size, extensions
-                // included.
-                let lamports = is_native_mint
+                // Wrapped SOL backs an explicit amount update with lamports on
+                // top of the rent floor for the account's actual size,
+                // extensions included. Leaving `amount` unset preserves
+                // existing lamports (such as unsynced deposits before
+                // SyncNative).
+                let lamports = (is_native_mint && amount_updated)
                     .then(|| {
                         svm_locker
                             .with_svm_reader(|svm_reader| {
@@ -5907,6 +5910,227 @@ mod tests {
         });
         assert_eq!(state.base.amount, wrapped);
         assert_eq!(account.lamports, rent + wrapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_token_account_preserves_unsynced_wrapped_sol_on_delegate_update() {
+        use spl_token_interface::{instruction::sync_native, state::Account as SplTokenAccount};
+
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let owner = Keypair::new();
+        let delegate = Pubkey::new_unique();
+        let mint = spl_token_interface::native_mint::id();
+        let token_program = spl_token_interface::id();
+        let wrapped = 1_000_000_000;
+        let deposit = 100_000_000;
+
+        client
+            .context
+            .svm_locker
+            .airdrop(&owner.pubkey(), 1_000_000_000)
+            .unwrap()
+            .unwrap();
+
+        client
+            .rpc
+            .set_token_account(
+                Some(client.context.clone()),
+                owner.pubkey().to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    amount: Some(wrapped),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let ata =
+            get_associated_token_address_with_program_id(&owner.pubkey(), &mint, &token_program);
+        let initial_lamports = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap().lamports);
+
+        client
+            .context
+            .svm_locker
+            .airdrop(&ata, deposit)
+            .unwrap()
+            .unwrap();
+
+        client
+            .rpc
+            .set_token_account(
+                Some(client.context.clone()),
+                owner.pubkey().to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    delegate: Some(SetSomeAccount::Account(delegate.to_string())),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let after_update = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap());
+        let state = SplTokenAccount::unpack(&after_update.data).unwrap();
+        assert_eq!(after_update.lamports, initial_lamports + deposit);
+        assert_eq!(state.amount, wrapped);
+        assert_eq!(state.delegate, COption::Some(delegate));
+
+        let sync_ix = sync_native(&token_program, &ata).unwrap();
+        let blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let tx = Transaction::new_signed_with_payer(
+            &[sync_ix],
+            Some(&owner.pubkey()),
+            &[&owner],
+            blockhash,
+        );
+        client
+            .context
+            .svm_locker
+            .with_svm_writer(|svm| svm.send_transaction(tx.into(), false, false))
+            .unwrap();
+
+        let after_sync = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap());
+        let synced_state = SplTokenAccount::unpack(&after_sync.data).unwrap();
+        assert_eq!(synced_state.amount, wrapped + deposit);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_set_token_2022_account_preserves_unsynced_wrapped_sol_on_delegate_update() {
+        use spl_token_2022_interface::{
+            extension::StateWithExtensions,
+            instruction::sync_native,
+            state::{Account as Token2022Account, Mint as Token2022Mint},
+        };
+
+        let client = TestSetup::new(SurfnetCheatcodesRpc::empty());
+        let owner = Keypair::new();
+        let delegate = Pubkey::new_unique();
+        let mint = spl_token_2022_interface::native_mint::id();
+        let token_program = spl_token_2022_interface::id();
+        let wrapped = 1_000_000_000;
+        let deposit = 100_000_000;
+
+        let mut mint_data = vec![0; Token2022Mint::LEN];
+        Token2022Mint {
+            decimals: spl_token_2022_interface::native_mint::DECIMALS,
+            is_initialized: true,
+            ..Default::default()
+        }
+        .pack_into_slice(&mut mint_data);
+        let mint_rent = client.context.svm_locker.with_svm_reader(|svm| {
+            svm.inner
+                .minimum_balance_for_rent_exemption(mint_data.len())
+        });
+        set_account(
+            &client,
+            &mint,
+            &Account {
+                lamports: mint_rent,
+                data: mint_data,
+                owner: token_program,
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        client
+            .context
+            .svm_locker
+            .airdrop(&owner.pubkey(), 1_000_000_000)
+            .unwrap()
+            .unwrap();
+
+        client
+            .rpc
+            .set_token_account(
+                Some(client.context.clone()),
+                owner.pubkey().to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    amount: Some(wrapped),
+                    ..Default::default()
+                },
+                Some(token_program.to_string()),
+            )
+            .await
+            .unwrap();
+
+        let ata =
+            get_associated_token_address_with_program_id(&owner.pubkey(), &mint, &token_program);
+        let initial_lamports = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap().lamports);
+
+        client
+            .context
+            .svm_locker
+            .airdrop(&ata, deposit)
+            .unwrap()
+            .unwrap();
+
+        client
+            .rpc
+            .set_token_account(
+                Some(client.context.clone()),
+                owner.pubkey().to_string(),
+                mint.to_string(),
+                TokenAccountUpdate {
+                    delegate: Some(SetSomeAccount::Account(delegate.to_string())),
+                    ..Default::default()
+                },
+                Some(token_program.to_string()),
+            )
+            .await
+            .unwrap();
+
+        let after_update = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap());
+        let state = StateWithExtensions::<Token2022Account>::unpack(&after_update.data).unwrap();
+        assert_eq!(after_update.lamports, initial_lamports + deposit);
+        assert_eq!(state.base.amount, wrapped);
+        assert_eq!(state.base.delegate, COption::Some(delegate));
+
+        let sync_ix = sync_native(&token_program, &ata).unwrap();
+        let blockhash = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.latest_blockhash());
+        let tx = Transaction::new_signed_with_payer(
+            &[sync_ix],
+            Some(&owner.pubkey()),
+            &[&owner],
+            blockhash,
+        );
+        client
+            .context
+            .svm_locker
+            .with_svm_writer(|svm| svm.send_transaction(tx.into(), false, false))
+            .unwrap();
+
+        let after_sync = client
+            .context
+            .svm_locker
+            .with_svm_reader(|svm| svm.inner.get_account(&ata).unwrap().unwrap());
+        let synced_state =
+            StateWithExtensions::<Token2022Account>::unpack(&after_sync.data).unwrap();
+        assert_eq!(synced_state.base.amount, wrapped + deposit);
     }
 
     #[tokio::test(flavor = "multi_thread")]
